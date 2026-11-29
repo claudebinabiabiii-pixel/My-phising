@@ -27,11 +27,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Notify server — build started
-        if: inputs.callback_url != ''
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
           curl -s -X POST "${{ inputs.callback_url }}" \
             -H "Content-Type: application/json" \
-            -d "{\"job_id\": \"${{ inputs.job_id }}\", \"status\": \"running\", \"log_lines\": [\"[GITHUB] Runner aktif — setup JDK...\"]}" || true
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"status\":\"running\",\"log_lines\":[\"[GITHUB] Runner aktif — setup JDK...\"]}" || true
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -40,11 +40,11 @@ jobs:
           distribution: 'temurin'
 
       - name: Notify server — JDK ready
-        if: inputs.callback_url != ''
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
           curl -s -X POST "${{ inputs.callback_url }}" \
             -H "Content-Type: application/json" \
-            -d "{\"job_id\": \"${{ inputs.job_id }}\", \"log_lines\": [\"[GITHUB] JDK 17 siap — mengunduh Base ZIP...\"]}" || true
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"log_lines\":[\"[GITHUB] JDK 17 siap — mengunduh Base ZIP...\"]}" || true
 
       - name: Download Base ZIP from repo
         run: |
@@ -53,7 +53,6 @@ jobs:
             echo "Base ZIP tidak ditemukan di: $BASE_PATH"
             exit 1
           fi
-          echo "Base ZIP ditemukan: $BASE_PATH"
           mkdir -p build_workspace
           cp "$BASE_PATH" build_workspace/base.zip
 
@@ -61,7 +60,6 @@ jobs:
         working-directory: build_workspace
         run: |
           unzip -q base.zip -d project
-          echo "Isi project:"
           ls -la project/
 
       - name: Detect project root
@@ -70,21 +68,20 @@ jobs:
         run: |
           GRADLEW_PATH=$(find project -name "gradlew" -maxdepth 5 | head -1)
           if [ -z "$GRADLEW_PATH" ]; then
-            echo "Tidak ditemukan gradlew di ZIP"
+            echo "Tidak ditemukan gradlew"
             exit 1
           fi
           SUBDIR=$(dirname "$GRADLEW_PATH")
-          echo "Gradlew ditemukan di: $SUBDIR"
           echo "root=build_workspace/$SUBDIR" >> "$GITHUB_OUTPUT"
 
       - name: Notify server — building
-        if: inputs.callback_url != ''
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
           curl -s -X POST "${{ inputs.callback_url }}" \
             -H "Content-Type: application/json" \
-            -d "{\"job_id\": \"${{ inputs.job_id }}\", \"log_lines\": [\"[GRADLE] Memulai assembleRelease...\"]}" || true
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"log_lines\":[\"[GRADLE] Memulai assembleRelease...\"]}" || true
 
-      - name: Grant gradlew execute permission
+      - name: Grant gradlew permission
         run: chmod +x "${{ steps.detect.outputs.root }}/gradlew"
 
       - name: Normalize PNG icons
@@ -99,11 +96,11 @@ jobs:
         working-directory: ${{ steps.detect.outputs.root }}
         run: |
           ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle_output.txt
-          echo "Build selesai"
 
       - name: Send gradle logs to server
-        if: always() && inputs.callback_url != ''
+        if: always()
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
           if [ -f /tmp/gradle_output.txt ]; then
             LOGS=$(tail -30 /tmp/gradle_output.txt | python3 -c "import sys,json; print(json.dumps(sys.stdin.read().split('\n')))")
           else
@@ -111,7 +108,7 @@ jobs:
           fi
           curl -s -X POST "${{ inputs.callback_url }}" \
             -H "Content-Type: application/json" \
-            -d "{\"job_id\": \"${{ inputs.job_id }}\", \"log_lines\": $LOGS}" || true
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"log_lines\":$LOGS}" || true
 
       - name: Find APK output
         id: findapk
@@ -122,36 +119,61 @@ jobs:
             APK=$(find . -name "*.apk" | head -1)
           fi
           if [ -z "$APK" ]; then
-            echo "APK output tidak ditemukan!"
+            echo "APK tidak ditemukan"
             exit 1
           fi
           APK="${APK#./}"
           echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
-          echo "APK: $APK"
+          echo "APK found: $APK"
 
-      - name: Upload APK artifact
+      # ── CRITICAL: Upload APK binary langsung ke server via multipart ──────
+      - name: Push APK ke server
+        id: push_apk
+        run: |
+          APK_FULL="${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}"
+          echo "Uploading $APK_FULL ke server..."
+          
+          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
+            "${{ inputs.callback_url }}/apk" \
+            -F "job_id=${{ inputs.job_id }}" \
+            -F "apk=@${APK_FULL};type=application/vnd.android.package-archive")
+          
+          HTTP_CODE=$(echo "$RESPONSE" | tail -1)
+          BODY=$(echo "$RESPONSE" | head -1)
+          
+          echo "Server response: $BODY (HTTP $HTTP_CODE)"
+          
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "PUSH_FAILED=true" >> "$GITHUB_ENV"
+          else
+            echo "PUSH_FAILED=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Upload APK artifact (fallback)
         uses: actions/upload-artifact@v4
         with:
           name: app-release-${{ inputs.job_id }}
           path: ${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}
           retention-days: 3
 
+      # ── Notify success ────────────────────────────────────────────────────
       - name: Notify server — success
-        if: success() && inputs.callback_url != ''
+        if: success()
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
           curl -s -X POST "${{ inputs.callback_url }}" \
             -H "Content-Type: application/json" \
-            -d "{\"job_id\": \"${{ inputs.job_id }}\", \"status\": \"success\", \"download_path\": \"/api/native/artifact/${{ inputs.job_id }}\", \"log_lines\": [\"[GITHUB] Build berhasil! APK siap didownload.\"]}" || true
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"status\":\"success\",\"download_path\":\"/api/native/artifact/${{ inputs.job_id }}\",\"log_lines\":[\"[GITHUB] Build berhasil! APK siap didownload.\"]}" || true
 
       - name: Notify server — failed
-        if: failure() && inputs.callback_url != ''
+        if: failure()
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
           if [ -f /tmp/gradle_output.txt ]; then
-            ERROR_MSG=$(tail -5 /tmp/gradle_output.txt | tr '\n' ' ' | head -c 300)
+            ERROR_MSG=$(tail -5 /tmp/gradle_output.txt | tr '\n' ' ' | cut -c1-300)
           else
-            ERROR_MSG="Build gagal sebelum Gradle sempat jalan"
+            ERROR_MSG="Build gagal sebelum Gradle jalan"
           fi
           curl -s -X POST "${{ inputs.callback_url }}" \
             -H "Content-Type: application/json" \
-            -d "{\"job_id\": \"${{ inputs.job_id }}\", \"status\": \"failed\", \"error\": \"$ERROR_MSG\", \"log_lines\": [\"[ERROR] $ERROR_MSG\"]}" || true
-
+            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"status\":\"failed\",\"error\":\"${ERROR_MSG}\",\"log_lines\":[\"[ERROR] ${ERROR_MSG}\"]}" || true
