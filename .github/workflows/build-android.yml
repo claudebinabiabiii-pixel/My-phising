@@ -60,6 +60,7 @@ jobs:
         working-directory: build_workspace
         run: |
           unzip -q base.zip -d project
+          echo "Isi project:"
           ls -la project/
 
       - name: Detect project root
@@ -68,10 +69,11 @@ jobs:
         run: |
           GRADLEW_PATH=$(find project -name "gradlew" -maxdepth 5 | head -1)
           if [ -z "$GRADLEW_PATH" ]; then
-            echo "Tidak ditemukan gradlew"
+            echo "Tidak ditemukan gradlew di ZIP"
             exit 1
           fi
           SUBDIR=$(dirname "$GRADLEW_PATH")
+          echo "Gradlew ditemukan di: $SUBDIR"
           echo "root=build_workspace/$SUBDIR" >> "$GITHUB_OUTPUT"
 
       - name: Notify server — building
@@ -126,28 +128,29 @@ jobs:
           echo "apk_path=$APK" >> "$GITHUB_OUTPUT"
           echo "APK found: $APK"
 
-      # ── CRITICAL: Upload APK binary langsung ke server via multipart ──────
       - name: Push APK ke server
-        id: push_apk
         run: |
+          [ -z "${{ inputs.callback_url }}" ] && exit 0
+
           APK_FULL="${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}"
-          echo "Uploading $APK_FULL ke server..."
-          
-          RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
-            "${{ inputs.callback_url }}/apk" \
+          PUSH_URL="${{ inputs.callback_url }}/apk"
+
+          echo "Uploading ke: $PUSH_URL"
+          echo "File: $APK_FULL"
+
+          HTTP_CODE=$(curl -s -o /tmp/push_response.txt -w "%{http_code}" \
+            --max-time 120 \
+            --retry 3 \
+            --retry-delay 5 \
+            -X POST "$PUSH_URL" \
             -F "job_id=${{ inputs.job_id }}" \
-            -F "apk=@${APK_FULL};type=application/vnd.android.package-archive")
-          
-          HTTP_CODE=$(echo "$RESPONSE" | tail -1)
-          BODY=$(echo "$RESPONSE" | head -1)
-          
-          echo "Server response: $BODY (HTTP $HTTP_CODE)"
-          
-          if [ "$HTTP_CODE" != "200" ]; then
-            echo "PUSH_FAILED=true" >> "$GITHUB_ENV"
-          else
-            echo "PUSH_FAILED=false" >> "$GITHUB_ENV"
-          fi
+            -F "apk=@${APK_FULL};type=application/vnd.android.package-archive") || true
+
+          echo "HTTP: $HTTP_CODE"
+          cat /tmp/push_response.txt || true
+
+          # Jangan fail build karena push gagal — fallback ke artifact
+          exit 0
 
       - name: Upload APK artifact (fallback)
         uses: actions/upload-artifact@v4
@@ -156,7 +159,6 @@ jobs:
           path: ${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}
           retention-days: 3
 
-      # ── Notify success ────────────────────────────────────────────────────
       - name: Notify server — success
         if: success()
         run: |
