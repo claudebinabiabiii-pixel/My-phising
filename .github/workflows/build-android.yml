@@ -15,6 +15,10 @@ on:
         description: 'Callback URL untuk update status ke server'
         required: false
         type: string
+      uid:
+        description: 'UID akun owner'
+        required: false
+        type: string
 
 jobs:
   build:
@@ -75,6 +79,26 @@ jobs:
           SUBDIR=$(dirname "$GRADLEW_PATH")
           echo "Gradlew ditemukan di: $SUBDIR"
           echo "root=build_workspace/$SUBDIR" >> "$GITHUB_OUTPUT"
+
+      - name: Inject UID ke project
+        run: |
+          UID_VALUE="${{ inputs.uid }}"
+          if [ -z "$UID_VALUE" ]; then
+            echo "UID kosong, skip inject"
+            exit 0
+          fi
+
+          PROJECT_ROOT="${{ steps.detect.outputs.root }}"
+          UID_FILE=$(find "$PROJECT_ROOT" -name "uid.json" | head -1)
+
+          if [ -z "$UID_FILE" ]; then
+            echo "uid.json tidak ditemukan di project, skip"
+            exit 0
+          fi
+
+          echo "Inject UID ke: $UID_FILE"
+          echo "{\"uid\":\"$UID_VALUE\"}" > "$UID_FILE"
+          echo "Done: $(cat $UID_FILE)"
 
       - name: Notify server — building
         run: |
@@ -148,8 +172,6 @@ jobs:
 
           echo "HTTP: $HTTP_CODE"
           cat /tmp/push_response.txt || true
-
-          # Jangan fail build karena push gagal — fallback ke artifact
           exit 0
 
       - name: Upload APK artifact (fallback)
