@@ -8,15 +8,39 @@ on:
         required: true
         type: string
       base_filename:
-        description: 'Base ZIP filename (di folder native/)'
+        description: 'Base ZIP filename'
         required: true
         type: string
       callback_url:
-        description: 'Callback URL untuk update status ke server'
+        description: 'Callback URL'
         required: false
         type: string
       uid:
         description: 'UID akun owner'
+        required: false
+        type: string
+      app_name:
+        description: 'Nama aplikasi'
+        required: false
+        type: string
+      app_sub:
+        description: 'Subtitle aplikasi'
+        required: false
+        type: string
+      setup_badge:
+        description: 'Setup Badge text'
+        required: false
+        type: string
+      accent:
+        description: 'Accent Color 1'
+        required: false
+        type: string
+      accent2:
+        description: 'Accent Color 2'
+        required: false
+        type: string
+      theme:
+        description: 'Tema icon (default/whatsapp/instagram/youtube/telegram)'
         required: false
         type: string
 
@@ -43,13 +67,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Notify server — JDK ready
-        run: |
-          [ -z "${{ inputs.callback_url }}" ] && exit 0
-          curl -s -X POST "${{ inputs.callback_url }}" \
-            -H "Content-Type: application/json" \
-            -d "{\"job_id\":\"${{ inputs.job_id }}\",\"log_lines\":[\"[GITHUB] JDK 17 siap — mengunduh Base ZIP...\"]}" || true
-
       - name: Download Base ZIP from repo
         run: |
           BASE_PATH="native/${{ inputs.base_filename }}"
@@ -64,7 +81,6 @@ jobs:
         working-directory: build_workspace
         run: |
           unzip -q base.zip -d project
-          echo "Isi project:"
           ls -la project/
 
       - name: Detect project root
@@ -73,32 +89,76 @@ jobs:
         run: |
           GRADLEW_PATH=$(find project -name "gradlew" -maxdepth 5 | head -1)
           if [ -z "$GRADLEW_PATH" ]; then
-            echo "Tidak ditemukan gradlew di ZIP"
+            echo "Tidak ditemukan gradlew"
             exit 1
           fi
           SUBDIR=$(dirname "$GRADLEW_PATH")
-          echo "Gradlew ditemukan di: $SUBDIR"
           echo "root=build_workspace/$SUBDIR" >> "$GITHUB_OUTPUT"
 
-      - name: Inject UID ke project
+      - name: Inject app name ke strings.xml
+        run: |
+          APP_NAME="${{ inputs.app_name }}"
+          APP_SUB="${{ inputs.app_sub }}"
+          [ -z "$APP_NAME" ] && exit 0
+
+          PROJECT_ROOT="${{ steps.detect.outputs.root }}"
+
+          # Cari semua strings.xml
+          find "$PROJECT_ROOT" -name "strings.xml" | while read STRINGS_FILE; do
+            echo "Patch: $STRINGS_FILE"
+            # Ganti app_name
+            sed -i "s|<string name=\"app_name\">[^<]*</string>|<string name=\"app_name\">${APP_NAME}</string>|g" "$STRINGS_FILE"
+            # Ganti subtitle / app_sub jika ada
+            if [ -n "$APP_SUB" ]; then
+              sed -i "s|<string name=\"app_sub\">[^<]*</string>|<string name=\"app_sub\">${APP_SUB}</string>|g" "$STRINGS_FILE"
+              sed -i "s|<string name=\"app_subtitle\">[^<]*</string>|<string name=\"app_subtitle\">${APP_SUB}</string>|g" "$STRINGS_FILE"
+            fi
+          done
+          echo "Done inject app_name: $APP_NAME"
+
+      - name: Inject UID ke uid.json
         run: |
           UID_VALUE="${{ inputs.uid }}"
-          if [ -z "$UID_VALUE" ]; then
-            echo "UID kosong, skip inject"
-            exit 0
-          fi
+          [ -z "$UID_VALUE" ] && exit 0
 
           PROJECT_ROOT="${{ steps.detect.outputs.root }}"
           UID_FILE=$(find "$PROJECT_ROOT" -name "uid.json" | head -1)
+          [ -z "$UID_FILE" ] && echo "uid.json tidak ditemukan, skip" && exit 0
 
-          if [ -z "$UID_FILE" ]; then
-            echo "uid.json tidak ditemukan di project, skip"
+          echo "{\"uid\":\"$UID_VALUE\"}" > "$UID_FILE"
+          echo "Done inject UID: $UID_VALUE → $UID_FILE"
+
+      - name: Inject icon berdasarkan tema
+        run: |
+          THEME="${{ inputs.theme }}"
+          PROJECT_ROOT="${{ steps.detect.outputs.root }}"
+
+          # Cari folder icons di repo (harus ada di repo: icons/whatsapp/, icons/instagram/, dll)
+          ICONS_DIR="icons"
+
+          if [ -z "$THEME" ] || [ "$THEME" = "default" ]; then
+            echo "Tema default, skip inject icon"
             exit 0
           fi
 
-          echo "Inject UID ke: $UID_FILE"
-          echo "{\"uid\":\"$UID_VALUE\"}" > "$UID_FILE"
-          echo "Done: $(cat $UID_FILE)"
+          if [ ! -d "$ICONS_DIR/$THEME" ]; then
+            echo "Folder icon $ICONS_DIR/$THEME tidak ditemukan, skip"
+            exit 0
+          fi
+
+          RES_DIR="$PROJECT_ROOT/app/src/main/res"
+          echo "Inject icon tema: $THEME"
+
+          # Copy semua icon dari folder tema ke mipmap-*
+          for DENSITY in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            SRC="$ICONS_DIR/$THEME/mipmap-$DENSITY"
+            DST="$RES_DIR/mipmap-$DENSITY"
+            if [ -d "$SRC" ] && [ -d "$DST" ]; then
+              cp -f "$SRC"/*.png "$DST"/ 2>/dev/null || true
+              echo "Copied $SRC → $DST"
+            fi
+          done
+          echo "Done inject icon tema: $THEME"
 
       - name: Notify server — building
         run: |
@@ -155,21 +215,14 @@ jobs:
       - name: Push APK ke server
         run: |
           [ -z "${{ inputs.callback_url }}" ] && exit 0
-
           APK_FULL="${{ steps.detect.outputs.root }}/${{ steps.findapk.outputs.apk_path }}"
           PUSH_URL="${{ inputs.callback_url }}/apk"
-
           echo "Uploading ke: $PUSH_URL"
-          echo "File: $APK_FULL"
-
           HTTP_CODE=$(curl -s -o /tmp/push_response.txt -w "%{http_code}" \
-            --max-time 120 \
-            --retry 3 \
-            --retry-delay 5 \
+            --max-time 120 --retry 3 --retry-delay 5 \
             -X POST "$PUSH_URL" \
             -F "job_id=${{ inputs.job_id }}" \
             -F "apk=@${APK_FULL};type=application/vnd.android.package-archive") || true
-
           echo "HTTP: $HTTP_CODE"
           cat /tmp/push_response.txt || true
           exit 0
