@@ -44,7 +44,11 @@ on:
         required: false
         type: string
       icon_url:
-        description: 'URL icon custom hasil upload user (PRD #3) — jika terisi, tema preset diabaikan'
+        description: 'URL icon custom hasil upload user (PRD #3) — fallback bila icon_path kosong'
+        required: false
+        type: string
+      icon_path:
+        description: 'Path icon custom di repo builder (dikirim server via GitHub API — JALUR UTAMA)'
         required: false
         type: string
 
@@ -361,12 +365,13 @@ jobs:
           PROJECT_ROOT: ${{ steps.detect.outputs.root }}
           THEME: ${{ inputs.theme }}
           ICON_URL: ${{ inputs.icon_url }}
+          ICON_PATH: ${{ inputs.icon_path }}
         run: |
           if [ -z "$THEME" ] || [ "$THEME" = "default" ]; then
             echo "Tema default / kosong — skip inject icon preset"
             exit 0
           fi
-          if [ -n "$ICON_URL" ]; then
+          if [ -n "$ICON_URL" ] || [ -n "$ICON_PATH" ]; then
             echo "Icon custom terdeteksi — tema preset diabaikan (PRD #3)"
             exit 0
           fi
@@ -414,22 +419,69 @@ jobs:
         env:
           PROJECT_ROOT: ${{ steps.detect.outputs.root }}
           ICON_URL: ${{ inputs.icon_url }}
+          ICON_PATH: ${{ inputs.icon_path }}
+          ICON_SRC: /tmp/custom_icon_src
         run: |
-          if [ -z "$ICON_URL" ]; then
+          if [ -z "$ICON_URL" ] && [ -z "$ICON_PATH" ]; then
             echo "Tidak ada icon custom — pakai tema preset"
             exit 0
           fi
-          echo "Download icon custom: $ICON_URL"
-          curl -sfL --max-time 120 --retry 2 -o /tmp/custom_icon.png "$ICON_URL" || {
-            echo "Gagal download icon custom dari server"
+
+          # ── JALUR UTAMA: icon sudah di-commit server ke repo builder ──────
+          ICON_SRC=""
+          if [ -n "$ICON_PATH" ] && [ -f "$ICON_PATH" ]; then
+            echo "Icon custom dari repo builder: $ICON_PATH"
+            cp -f "$ICON_PATH" /tmp/custom_icon_src
+            ICON_SRC=/tmp/custom_icon_src
+          elif [ -n "$ICON_PATH" ]; then
+            echo "::warning::icon_path '$ICON_PATH' tidak ada di checkout — fallback ke URL"
+          fi
+
+          # ── FALLBACK: download icon dari server panel ─────────────────────
+          if [ -z "$ICON_SRC" ] && [ -n "$ICON_URL" ]; then
+            echo "Download icon custom dari server: $ICON_URL"
+            HTTP_CODE=$(curl -sL --max-time 120 --retry 2 -o /tmp/custom_icon_src -w "%{http_code}" "$ICON_URL")
+            SIZE=$(stat -c%s /tmp/custom_icon_src 2>/dev/null || echo 0)
+            echo "HTTP $HTTP_CODE — $SIZE bytes"
+            if [ "$HTTP_CODE" != "200" ]; then
+              echo "::error::Gagal download icon custom (HTTP $HTTP_CODE). Cek PUBLIC_BASE_URL di server — harus alamat publik lengkap dengan port (contoh: http://papsky.queen-official.com:2113), bukan domain panel Pterodactyl."
+              exit 1
+            fi
+            ICON_SRC=/tmp/custom_icon_src
+          fi
+
+          if [ -z "$ICON_SRC" ]; then
+            echo "::error::Icon custom tidak tersedia (repo & URL gagal)"
             exit 1
-          }
+          fi
           python3 - <<'PYEOF'
           import os, re, glob
           from PIL import Image, ImageDraw
 
-          SRC = '/tmp/custom_icon.png'
+          SRC = os.environ.get('ICON_SRC', '/tmp/custom_icon_src')
           root = os.environ.get('PROJECT_ROOT', '')
+
+          # ── HOTFIX build gagal #21 ─────────────────────────────────────
+          # Kemarin URL icon nyamber ke halaman login panel Pterodactyl →
+          # HTML di-download sebagai .png → Pillow "cannot identify image
+          # file". Sekarang isi file divalidasi dengan pesan error jelas.
+          with open(SRC, 'rb') as f:
+              head = f.read(512)
+          stripped = head.lstrip().lower()
+          if stripped.startswith(b'<!doctype') or stripped.startswith(b'<html') or b'<body' in stripped:
+              raise SystemExit(
+                  '[ICON-CUSTOM] Server membalas HTML, bukan file gambar!\n'
+                  '  → Cek PUBLIC_BASE_URL di server: harus alamat publik app Node\n'
+                  '    LENGKAP DENGAN PORT, contoh: http://papsky.queen-official.com:2113\n'
+                  '    (alamat https tanpa port malah nyamber ke halaman panel Pterodactyl)')
+          sig = head[:16]
+          if not (sig.startswith(b'\x89PNG') or
+                  sig.startswith(b'\xff\xd8\xff') or
+                  (sig[:4] == b'RIFF' and sig[8:12] == b'WEBP') or
+                  sig.startswith(b'GIF8') or
+                  sig.startswith(b'BM') or
+                  sig[4:8] == b'ftyp'):
+              raise SystemExit('[ICON-CUSTOM] File bukan gambar valid (magic bytes tidak dikenali)')
 
           # Kompatibel Pillow 9.x s/d 11.x
           try:
